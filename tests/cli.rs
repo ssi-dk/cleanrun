@@ -10,9 +10,15 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cleanrun"))
 }
 
-fn run(args: &[String]) -> Output {
+fn run_with_config(config_path: &Path) -> Output {
+    run_with_config_and_flags(config_path, &[])
+}
+
+fn run_with_config_and_flags(config_path: &Path, extra: &[&str]) -> Output {
     Command::new(bin())
-        .args(args)
+        .arg("--config-path")
+        .arg(config_path)
+        .args(extra)
         .output()
         .expect("failed to execute cleanrun")
 }
@@ -34,6 +40,7 @@ struct Scratch {
     target: PathBuf,
     log_file: PathBuf,
     deleted_list: PathBuf,
+    config_path: PathBuf,
 }
 
 impl Scratch {
@@ -43,23 +50,25 @@ impl Scratch {
         fs::create_dir(&target).unwrap();
         let log_file = tmp.path().join("cleanrun.log");
         let deleted_list = tmp.path().join("deleted.list");
+        let config_path = tmp.path().join("config.yaml");
         Self {
             _tmp: tmp,
             target,
             log_file,
             deleted_list,
+            config_path,
         }
     }
 
-    fn common_args(&self) -> Vec<String> {
-        vec![
-            self.target.display().to_string(),
-            "30d".into(),
-            "--log-file".into(),
-            self.log_file.display().to_string(),
-            "--deleted-list".into(),
-            self.deleted_list.display().to_string(),
-        ]
+    fn write_config(&self, period: &str) {
+        let yaml = format!(
+            "target: {}\nperiod: {}\nlog_file: {}\ndeleted_list: {}\n",
+            self.target.display(),
+            period,
+            self.log_file.display(),
+            self.deleted_list.display(),
+        );
+        fs::write(&self.config_path, yaml).unwrap();
     }
 }
 
@@ -68,9 +77,9 @@ fn deletes_old_keeps_new() {
     let s = Scratch::new();
     let old = mkdir_aged(&s.target, "old", days(60));
     let new = mkdir_aged(&s.target, "new", days(1));
+    s.write_config("30d");
 
-    let args = s.common_args();
-    let out = run(&args);
+    let out = run_with_config(&s.config_path);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -88,10 +97,9 @@ fn deletes_old_keeps_new() {
 fn dry_run_deletes_nothing_and_skips_list_file() {
     let s = Scratch::new();
     let old = mkdir_aged(&s.target, "old", days(60));
+    s.write_config("30d");
 
-    let mut args = s.common_args();
-    args.push("--dry-run".into());
-    let out = run(&args);
+    let out = run_with_config_and_flags(&s.config_path, &["--dry-run"]);
     assert!(out.status.success());
 
     assert!(old.exists(), "dry-run must not delete");
@@ -105,9 +113,9 @@ fn dry_run_deletes_nothing_and_skips_list_file() {
 fn safeguard_skips_ancient_dirs() {
     let s = Scratch::new();
     let ancient = mkdir_aged(&s.target, "ancient", days(365 * 10));
+    s.write_config("30d");
 
-    let args = s.common_args();
-    let out = run(&args);
+    let out = run_with_config(&s.config_path);
     assert!(out.status.success());
 
     assert!(ancient.exists(), "safeguard should skip 10-year-old dir");
@@ -127,9 +135,9 @@ fn files_at_top_level_are_ignored() {
     fs::write(&old_file, b"data").unwrap();
     let mtime = SystemTime::now() - days(60);
     filetime::set_file_mtime(&old_file, FileTime::from_system_time(mtime)).unwrap();
+    s.write_config("30d");
 
-    let args = s.common_args();
-    let out = run(&args);
+    let out = run_with_config(&s.config_path);
     assert!(out.status.success());
 
     assert!(old_file.exists(), "loose files must not be deleted");
@@ -140,9 +148,9 @@ fn appends_to_existing_list() {
     let s = Scratch::new();
     fs::write(&s.deleted_list, "previous-run\n").unwrap();
     let old = mkdir_aged(&s.target, "old", days(60));
+    s.write_config("30d");
 
-    let args = s.common_args();
-    let out = run(&args);
+    let out = run_with_config(&s.config_path);
     assert!(out.status.success());
 
     let listed = fs::read_to_string(&s.deleted_list).unwrap();
@@ -153,15 +161,9 @@ fn appends_to_existing_list() {
 #[test]
 fn invalid_period_exits_nonzero() {
     let s = Scratch::new();
-    let out = Command::new(bin())
-        .arg(&s.target)
-        .arg("notaduration")
-        .arg("--log-file")
-        .arg(&s.log_file)
-        .arg("--deleted-list")
-        .arg(&s.deleted_list)
-        .output()
-        .unwrap();
+    s.write_config("notaduration");
+
+    let out = run_with_config(&s.config_path);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("invalid period"), "stderr was: {stderr}");
@@ -170,14 +172,57 @@ fn invalid_period_exits_nonzero() {
 #[test]
 fn missing_target_exits_nonzero() {
     let s = Scratch::new();
-    let out = Command::new(bin())
-        .arg(s.target.join("does-not-exist"))
-        .arg("30d")
-        .arg("--log-file")
-        .arg(&s.log_file)
-        .arg("--deleted-list")
-        .arg(&s.deleted_list)
-        .output()
-        .unwrap();
+    let bogus = s.target.join("does-not-exist");
+    let yaml = format!(
+        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\n",
+        bogus.display(),
+        s.log_file.display(),
+        s.deleted_list.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config(&s.config_path);
     assert!(!out.status.success());
+}
+
+#[test]
+fn example_config_is_parseable() {
+    // Load the example config, redirect its paths at tmp locations, and run
+    // the binary in dry-run mode. Guards against the shipped example drifting
+    // out of sync with the Config schema.
+    let example = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.yaml"))
+        .expect("examples/config.yaml should exist");
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&example).expect("example config must be valid YAML");
+
+    let s = Scratch::new();
+    let map = value
+        .as_mapping_mut()
+        .expect("example config must be a mapping");
+    map.insert("target".into(), s.target.display().to_string().into());
+    map.insert("log_file".into(), s.log_file.display().to_string().into());
+    map.insert(
+        "deleted_list".into(),
+        s.deleted_list.display().to_string().into(),
+    );
+    fs::write(&s.config_path, serde_yaml::to_string(&value).unwrap()).unwrap();
+
+    let out = run_with_config_and_flags(&s.config_path, &["--dry-run"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn missing_config_file_exits_nonzero() {
+    let s = Scratch::new();
+    let out = run_with_config(&s.config_path);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to read config"),
+        "stderr was: {stderr}"
+    );
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use log::{LevelFilter, debug, info, warn};
+use serde::Deserialize;
 
 // Do not delete directories older than five years, to guard against computer
 // clock issues.
@@ -14,42 +15,62 @@ const SAFEGUARD: Duration = Duration::from_secs(5 * 365 * 24 * 60 * 60);
 #[derive(Parser, Debug)]
 #[command(about = "Delete top-level entries in a directory that are older than a given period.")]
 struct Args {
+    /// Path to the YAML configuration file.
+    #[arg(long)]
+    config_path: PathBuf,
+
+    /// Report what would be deleted without removing anything.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize, Debug)]
+struct Config {
     /// Directory to scan. Only its immediate children are considered.
     target: PathBuf,
 
     /// Max age, e.g. "30d", "2w", "1h". Anything older is deleted.
     period: String,
 
-    /// Report what would be deleted without removing anything.
-    #[arg(long)]
-    dry_run: bool,
-
     /// Path to the program log file.
-    #[arg(long)]
     log_file: PathBuf,
 
     /// Path to the file listing deleted top-level directories (one per line, appended).
-    #[arg(long)]
     deleted_list: PathBuf,
+}
+
+fn load_config(path: &Path) -> Result<Config, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    serde_yaml::from_str(&text)
+        .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    let period = match humantime::parse_duration(&args.period) {
-        Ok(d) => d,
+    let config = match load_config(&args.config_path) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("invalid period {:?}: {e}", args.period);
+            eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
 
-    if !args.target.is_dir() {
-        eprintln!("target is not a directory: {}", args.target.display());
+    let period = match humantime::parse_duration(&config.period) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("invalid period {:?}: {e}", config.period);
+            return ExitCode::from(2);
+        }
+    };
+
+    if !config.target.is_dir() {
+        eprintln!("target is not a directory: {}", config.target.display());
         return ExitCode::from(2);
     }
 
-    if let Err(e) = setup_logging(&args.log_file) {
+    if let Err(e) = setup_logging(&config.log_file) {
         eprintln!("failed to initialise logging: {e}");
         return ExitCode::from(2);
     }
@@ -57,12 +78,12 @@ fn main() -> ExitCode {
     let mut deleted_list = if args.dry_run {
         None
     } else {
-        match open_deleted_list(&args.deleted_list) {
+        match open_deleted_list(&config.deleted_list) {
             Ok(w) => Some(w),
             Err(e) => {
                 warn!(
                     "failed to open deleted list {}: {e}",
-                    args.deleted_list.display()
+                    config.deleted_list.display()
                 );
                 return ExitCode::from(2);
             }
@@ -71,11 +92,11 @@ fn main() -> ExitCode {
 
     debug!(
         "scanning {} with period {}",
-        args.target.display(),
+        config.target.display(),
         humantime::format_duration(period)
     );
 
-    match run(&args.target, period, args.dry_run, deleted_list.as_mut()) {
+    match run(&config.target, period, args.dry_run, deleted_list.as_mut()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             warn!("scan failed: {e}");
