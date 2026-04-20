@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -39,6 +39,7 @@ struct Config {
     target: PathBuf,
 
     /// Age threshold parsed from the `period` humantime string in the config file.
+    /// Duration is minimum 3 days
     period: Duration,
 
     /// Absolute path. Either an existing file, or a path whose parent directory exists.
@@ -73,6 +74,19 @@ impl TryFrom<UnvalidatedConfig> for Config {
         // Period parseable
         let period = humantime::parse_duration(&raw.period)
             .map_err(|e| format!("invalid period {:?}: {e}", raw.period))?;
+
+        // Period cannot be smaller than 24 hours. This is because this program measures the age of
+        // a run by the mtime of the top-level directory, however data can be written into subdirectories
+        // without modifying mtime.
+        // We assume the files are written over a period of < 24 hours (since sequencing takes at most
+        // that long), and so the time may be at most 24 hours off.
+        // Practically, the period is going to be > 14 days, so this is just a safety measure.
+        if period < Duration::from_hours(24 * 3) {
+            return Err(format!(
+                "In config, period must be at least 72 hours, but is set to {}",
+                humantime::format_duration(period)
+            ));
+        }
 
         // Target a canonical directory
         let target = fs::canonicalize(&raw.target)
@@ -126,14 +140,15 @@ impl TryFrom<UnvalidatedConfig> for Config {
 fn load_config(path: &Path) -> Result<Config, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-    debug!("config ({}):\n{}", path.display(), text.trim_end());
+    debug!("Config ({}):\n{}", path.display(), text.trim_end());
     let raw: UnvalidatedConfig = serde_yaml::from_str(&text)
         .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
     Config::try_from(raw)
 }
 
 enum DeletedList {
-    Actual(BufWriter<File>),
+    // Dyn object for testability
+    Actual(Box<dyn Write>),
     DryRun,
 }
 
@@ -142,10 +157,17 @@ impl DeletedList {
         matches!(self, DeletedList::DryRun)
     }
 
-    fn get_writer(&mut self) -> Option<&mut BufWriter<File>> {
+    fn record_deletion(&mut self, path: &Path) -> io::Result<()> {
         match self {
-            DeletedList::DryRun => None,
-            DeletedList::Actual(w) => Some(w),
+            DeletedList::DryRun => Ok(()),
+            DeletedList::Actual(writer) => writeln!(writer, "{}", path.display()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            DeletedList::DryRun => Ok(()),
+            DeletedList::Actual(writer) => writer.flush(),
         }
     }
 }
@@ -174,14 +196,14 @@ fn main() -> ExitCode {
         Ok(Some(f)) => f,
         Ok(None) => {
             debug!(
-                "another instance is running (lock held: {}); exiting",
+                "Another instance is running (lock held: {}); exiting",
                 config.lock_file_path.display()
             );
             return ExitCode::SUCCESS;
         }
         Err(e) => {
             warn!(
-                "failed to acquire lock {}: {e}",
+                "Failed to acquire lock {}: {e}",
                 config.lock_file_path.display()
             );
             return ExitCode::from(2);
@@ -195,7 +217,7 @@ fn main() -> ExitCode {
             Ok(w) => w,
             Err(e) => {
                 warn!(
-                    "failed to open deleted list {}: {e}",
+                    "Failed to open deleted list {}: {e}",
                     config.deleted_list.display()
                 );
                 return ExitCode::from(2);
@@ -203,22 +225,21 @@ fn main() -> ExitCode {
         }
     };
 
-    debug!(
-        "scanning directory {} for subdirectories older than {}",
-        config.target.display(),
-        humantime::format_duration(config.period)
-    );
-
     match run(&config.target, config.period, &mut deleted_list) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            warn!("scan failed: {e}");
+            warn!("Scan failed: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> std::io::Result<()> {
+fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> io::Result<()> {
+    info!(
+        "Cleaning {} with period {}",
+        target.display(),
+        humantime::format_duration(period)
+    );
     let now = SystemTime::now();
     let entries = fs::read_dir(target)?;
     let (mut removed, mut skipped) = (0u32, 0u32);
@@ -227,7 +248,7 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> std::
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                warn!("failed to read entry in {}: {e}", target.display());
+                warn!("Failed to read entry in {}: {e}", target.display());
                 continue;
             }
         };
@@ -236,7 +257,7 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> std::
         let metadata = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
-                warn!("stat failed for {}: {e}", path.display());
+                warn!("Stat failed for {}: {e}", path.display());
                 continue;
             }
         };
@@ -257,7 +278,7 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> std::
         let age = match now.duration_since(mtime) {
             Ok(a) => a,
             Err(_) => {
-                debug!("skipping {}: mtime in the future", path.display());
+                debug!("Skipping {}: mtime in the future", path.display());
                 continue;
             }
         };
@@ -283,39 +304,38 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> std::
         }
 
         if deleted_list.is_dry_run() {
-            info!("would remove {}", path.display());
+            info!("Would remove {}", entry.file_name().display());
             removed += 1;
             continue;
         }
 
-        info!("removing {}", path.display());
+        info!("Removing {}", entry.file_name().display());
         if let Err(e) = fs::remove_dir_all(&path) {
-            warn!("failed to remove {}: {e}", path.display());
+            warn!("Failed to remove {}: {e}", path.display());
             skipped += 1;
             continue;
         }
         removed += 1;
 
-        if let Some(writer) = deleted_list.get_writer()
-            && let Err(e) = writeln!(writer, "{}", path.display())
-        {
-            warn!("failed to record deletion of {}: {e}", path.display());
-        }
+        deleted_list.record_deletion(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to record deletion of {}: {e}", path.display()),
+            )
+        })?;
     }
 
-    if let Some(writer) = deleted_list.get_writer()
-        && let Err(e) = writer.flush()
-    {
-        warn!("failed to flush deleted list: {e}");
-    }
+    deleted_list
+        .flush()
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to flush deleted list: {e}")))?;
 
     let (removed_str, skipped_str) = if deleted_list.is_dry_run() {
         ("would be removed", "would be skipped")
     } else {
         ("removed", "skipped")
     };
-    debug!(
-        "done: {} {}, {} {}",
+    info!(
+        "Completed cleanrun: {} directories {}, {} directories {}",
         removed, removed_str, skipped, skipped_str
     );
     Ok(())
@@ -334,10 +354,10 @@ fn acquire_lock(path: &Path) -> std::io::Result<Option<File>> {
     }
 }
 
-fn open_deleted_list(path: &Path) -> std::io::Result<DeletedList> {
+fn open_deleted_list(path: &Path) -> io::Result<DeletedList> {
     debug!("Opening deleted list at path {}", path.display());
     let file = OpenOptions::new().create(true).append(true).open(path)?;
-    Ok(DeletedList::Actual(BufWriter::new(file)))
+    Ok(DeletedList::Actual(Box::new(BufWriter::new(file))))
 }
 
 fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
@@ -383,4 +403,56 @@ fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
     root.apply()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filetime::FileTime;
+    use tempfile::TempDir;
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn mkdir_aged(parent: &Path, name: &str, age: Duration) -> PathBuf {
+        let path = parent.join(name);
+        fs::create_dir(&path).unwrap();
+        let mtime = SystemTime::now() - age;
+        filetime::set_file_mtime(&path, FileTime::from_system_time(mtime)).unwrap();
+        path
+    }
+
+    fn days(n: u64) -> Duration {
+        Duration::from_secs(n * 24 * 60 * 60)
+    }
+
+    #[test]
+    fn run_stops_after_deleted_list_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        mkdir_aged(&target, "old-a", days(60));
+        mkdir_aged(&target, "old-b", days(60));
+
+        let mut deleted_list = DeletedList::Actual(Box::new(FailingWriter));
+        let err = run(&target, days(30), &mut deleted_list).unwrap_err();
+
+        assert!(err.to_string().contains("failed to record deletion"));
+
+        let remaining_old_dirs = fs::read_dir(&target)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(remaining_old_dirs, 1);
+    }
 }
