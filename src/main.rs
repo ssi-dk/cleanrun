@@ -1,12 +1,16 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use chrono::NaiveDate;
 use clap::Parser;
 use fs2::FileExt;
 use log::{LevelFilter, debug, info, warn};
+use regex::Regex;
 use serde::Deserialize;
 
 // Do not delete directories older than five years, to guard against computer
@@ -74,6 +78,29 @@ struct Config {
 
     /// Absolute path. Either an existing file, or a path whose parent directory exists.
     lock_file_path: PathBuf,
+}
+
+static ILLUMINA_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    // YYMMDD_[InstrumentSerialNumber]_[Run Number]_A[FlowCellBarcode]
+    Regex::new(r"^([0-9]{2}[0-2][0-9][0-3][0-9])_[A-Za-z0-9]+_[0-9]+_A[A-Za-z0-9]+$").unwrap()
+});
+
+enum RegexDateResult {
+    Date(NaiveDate),
+    Malformed(String),
+    NoRegexMatch,
+}
+
+fn match_illumina_run_name(s: &OsStr) -> RegexDateResult {
+    let caps = match s.to_str().and_then(|s| ILLUMINA_REGEX.captures(s)) {
+        Some(s) => s,
+        None => return RegexDateResult::NoRegexMatch,
+    };
+    let yymmdd = caps.get(1).unwrap().as_str();
+    match NaiveDate::parse_from_str(yymmdd, "%y%m%d") {
+        Err(_) => RegexDateResult::Malformed(yymmdd.to_owned()),
+        Ok(d) => RegexDateResult::Date(d),
+    }
 }
 
 impl TryFrom<UnvalidatedConfig> for Config {
@@ -311,10 +338,26 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> io::R
             }
         };
 
-        let age = match now.duration_since(mtime) {
+        let effective_mtime = match match_illumina_run_name(&entry.file_name()) {
+            RegexDateResult::NoRegexMatch => mtime,
+            RegexDateResult::Malformed(raw) => {
+                warn!(
+                    "Skipping {}: matched Illumina pattern but date is malformed: {raw}",
+                    entry.file_name().display()
+                );
+                skipped += 1;
+                continue;
+            }
+            RegexDateResult::Date(date) => {
+                let name_time: SystemTime = date.and_hms_opt(0, 0, 0).unwrap().and_utc().into();
+                mtime.min(name_time)
+            }
+        };
+
+        let age = match now.duration_since(effective_mtime) {
             Ok(a) => a,
             Err(_) => {
-                debug!("Skipping {}: mtime in the future", path.display());
+                warn!("Skipping {}: mtime in the future", path.display());
                 continue;
             }
         };

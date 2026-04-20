@@ -1,0 +1,19 @@
+# cleanrun example configuration.
+#
+# Scans `target` and deletes its immediate-child directories that are older
+# than `period`. Loose files and directories older than 5 years are ignored.
+
+# Directory to scan. Only its immediate children are considered.
+target: /usr/local/illumina/images
+
+# Max age of runs to keep, in humantime format (e.g. "30d", "2w", "1h").
+period: 30d
+
+# General program log (warnings, errors, info). Appended.
+log_file: /usr/local/illumina/runs/rit_managed/log/cleanrun.log
+
+# One line per deleted top-level directory. Appended. Not written during --dry-run.
+deleted_list: /usr/local/illumina/runs/rit_managed/log/deleted.list
+
+# Lock file path. Used to prevent concurrent instances. Parent directory must exist.
+lock_file_path: /usr/local/illumina/runs/rit_managed/flock/cleandir.lock
