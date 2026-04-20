@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 humantime = "2"
+fs2 = "0.4"
 log = "0.4"
 fern = "0.6"
 chrono = "0.4"

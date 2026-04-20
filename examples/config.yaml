@@ -14,3 +14,9 @@ log_file: /var/log/cleanrun/cleanrun.log
 
 # One line per deleted top-level directory. Appended. Not written during --dry-run.
 deleted_list: /var/log/cleanrun/deleted.list
+
+# Directory for the lock file. Must exist. Used to prevent concurrent instances.
+flock_dir: /run/lock
+
+# Name of the lock file inside flock_dir.
+lock_file_name: cleanrun.lock
