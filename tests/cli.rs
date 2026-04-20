@@ -40,6 +40,7 @@ struct Scratch {
     target: PathBuf,
     log_file: PathBuf,
     deleted_list: PathBuf,
+    lock_file_path: PathBuf,
     config_path: PathBuf,
 }
 
@@ -50,23 +51,26 @@ impl Scratch {
         fs::create_dir(&target).unwrap();
         let log_file = tmp.path().join("cleanrun.log");
         let deleted_list = tmp.path().join("deleted.list");
+        let lock_file_path = tmp.path().join("cleanrun.lock");
         let config_path = tmp.path().join("config.yaml");
         Self {
             _tmp: tmp,
             target,
             log_file,
             deleted_list,
+            lock_file_path,
             config_path,
         }
     }
 
     fn write_config(&self, period: &str) {
         let yaml = format!(
-            "target: {}\nperiod: {}\nlog_file: {}\ndeleted_list: {}\n",
+            "target: {}\nperiod: {}\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
             self.target.display(),
             period,
             self.log_file.display(),
             self.deleted_list.display(),
+            self.lock_file_path.display(),
         );
         fs::write(&self.config_path, yaml).unwrap();
     }
@@ -77,6 +81,7 @@ fn deletes_old_keeps_new() {
     let s = Scratch::new();
     let old = mkdir_aged(&s.target, "old", days(60));
     let new = mkdir_aged(&s.target, "new", days(1));
+    let expected_old = fs::canonicalize(&s.target).unwrap().join("old");
     s.write_config("30d");
 
     let out = run_with_config(&s.config_path);
@@ -90,7 +95,7 @@ fn deletes_old_keeps_new() {
     assert!(new.exists(), "new dir should remain");
 
     let listed = fs::read_to_string(&s.deleted_list).unwrap();
-    assert_eq!(listed.trim(), old.display().to_string());
+    assert_eq!(listed.trim(), expected_old.display().to_string());
 }
 
 #[test]
@@ -147,7 +152,8 @@ fn files_at_top_level_are_ignored() {
 fn appends_to_existing_list() {
     let s = Scratch::new();
     fs::write(&s.deleted_list, "previous-run\n").unwrap();
-    let old = mkdir_aged(&s.target, "old", days(60));
+    mkdir_aged(&s.target, "old", days(60));
+    let expected_old = fs::canonicalize(&s.target).unwrap().join("old");
     s.write_config("30d");
 
     let out = run_with_config(&s.config_path);
@@ -155,7 +161,10 @@ fn appends_to_existing_list() {
 
     let listed = fs::read_to_string(&s.deleted_list).unwrap();
     let lines: Vec<&str> = listed.lines().collect();
-    assert_eq!(lines, vec!["previous-run", &old.display().to_string()]);
+    assert_eq!(
+        lines,
+        vec!["previous-run", &expected_old.display().to_string()]
+    );
 }
 
 #[test]
@@ -174,10 +183,11 @@ fn missing_target_exits_nonzero() {
     let s = Scratch::new();
     let bogus = s.target.join("does-not-exist");
     let yaml = format!(
-        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\n",
+        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
         bogus.display(),
         s.log_file.display(),
         s.deleted_list.display(),
+        s.lock_file_path.display(),
     );
     fs::write(&s.config_path, yaml).unwrap();
 
@@ -204,6 +214,10 @@ fn example_config_is_parseable() {
     map.insert(
         "deleted_list".into(),
         s.deleted_list.display().to_string().into(),
+    );
+    map.insert(
+        "lock_file_path".into(),
+        s.lock_file_path.display().to_string().into(),
     );
     fs::write(&s.config_path, serde_yaml::to_string(&value).unwrap()).unwrap();
 
