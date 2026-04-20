@@ -234,6 +234,18 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.dry_run {
+        for (name, path) in [
+            ("log_file", &config.log_file),
+            ("deleted_list", &config.deleted_list),
+        ] {
+            if let Err(e) = check_writable(path) {
+                warn!("dry-run: cannot write to {name} {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     let mut deleted_list = if args.dry_run {
         DeletedList::DryRun
     } else {
@@ -376,6 +388,11 @@ fn acquire_lock(path: &Path) -> std::io::Result<Option<File>> {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn check_writable(path: &Path) -> io::Result<()> {
+    OpenOptions::new().create(true).append(true).open(path)?;
+    Ok(())
 }
 
 fn open_deleted_list(path: &Path) -> io::Result<DeletedList> {

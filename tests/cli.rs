@@ -99,7 +99,7 @@ fn deletes_old_keeps_new() {
 }
 
 #[test]
-fn dry_run_deletes_nothing_and_skips_list_file() {
+fn dry_run_deletes_nothing_and_checks_writability() {
     let s = Scratch::new();
     let old = mkdir_aged(&s.target, "old", days(60));
     s.write_config("30d");
@@ -108,10 +108,14 @@ fn dry_run_deletes_nothing_and_skips_list_file() {
     assert!(out.status.success());
 
     assert!(old.exists(), "dry-run must not delete");
-    assert!(
-        !s.deleted_list.exists(),
-        "dry-run must not create the deleted list"
-    );
+
+    // dry-run touches both files to verify writability
+    assert!(s.log_file.exists(), "dry-run must touch log_file");
+    assert!(s.deleted_list.exists(), "dry-run must touch deleted_list");
+
+    // but must not write any deletion records
+    let listed = fs::read_to_string(&s.deleted_list).unwrap();
+    assert!(listed.is_empty(), "dry-run must not write to deleted_list");
 }
 
 #[test]
