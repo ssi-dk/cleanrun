@@ -13,8 +13,32 @@ use serde::Deserialize;
 // clock issues.
 const SAFEGUARD: Duration = Duration::from_secs(5 * 365 * 24 * 60 * 60);
 
+fn long_version() -> &'static str {
+    let mut s = env!("CARGO_PKG_VERSION").to_owned();
+    match (
+        option_env!("VERGEN_GIT_SHA"),
+        option_env!("VERGEN_GIT_COMMIT_DATE"),
+    ) {
+        (Some(sha), Some(date)) => {
+            s.push_str(" commit ");
+            s.push_str(sha);
+            s.push_str(" at ");
+            s.push_str(date);
+            if option_env!("VERGEN_GIT_DIRTY").is_some_and(|s| s == "true") {
+                s.push_str(" (dirty git repository)");
+            }
+        }
+        _ => s.push_str(" (commit not available at build time)"),
+    }
+    Box::leak(s.into_boxed_str())
+}
+
 #[derive(Parser, Debug)]
-#[command(about = "Delete top-level entries in a directory that are older than a given period.")]
+#[command(
+    about = "Delete top-level entries in a directory that are older than a given period.",
+    version,
+    long_version = long_version()
+)]
 struct Args {
     /// Path to the YAML configuration file.
     #[arg(long)]
