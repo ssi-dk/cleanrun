@@ -13,6 +13,6 @@ This crate is SSI internal.
 
 ### On sequencing machine
 5. Download `/srv/data/NGS_Kaare/rit_managed` to the machine
-6. Test it works by running `<CLEANRUN> --config-path <CONFIG> --dryrun`. Use the absolute path to the `cleanrun` binary and the absolute path to the config file in `rit-deploy-cleanrun` that matches the sequencer
-7. If it worked, add a new cron job to `~/crontab.d`: `0 0 * * * <CLEANRUN> --config-path <CONFIG>` with the same values for cleanrun and config as you used in the test command above.
+6. Test it works by running `<CLEANRUN> --config-path <CONFIG> --dry-run`. Use the absolute path to the `cleanrun` binary and the absolute path to the config file in `rit-deploy-cleanrun` that matches the sequencer
+7. If it worked, add a new cron job to `~/crontab.d`: `0 0 * * * <CLEANRUN> --config-path <CONFIG>` with the same values for cleanrun and config as you used in the test command above. This makes the program run daily at midnight
 8. Schedule cronjobs with `cat ~/crontab.d/*.cron | crontab -`
