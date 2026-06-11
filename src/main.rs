@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::NaiveDate;
 use clap::Parser;
 use fs2::FileExt;
@@ -17,7 +18,7 @@ use serde::Deserialize;
 // clock issues.
 const SAFEGUARD: Duration = Duration::from_secs(5 * 365 * 24 * 60 * 60);
 
-fn long_version() -> &'static str {
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
     let mut s = env!("CARGO_PKG_VERSION").to_owned();
     match (
         option_env!("VERGEN_GIT_SHA"),
@@ -34,7 +35,15 @@ fn long_version() -> &'static str {
         }
         _ => s.push_str(" (commit not available at build time)"),
     }
-    Box::leak(s.into_boxed_str())
+    s
+});
+
+fn long_version() -> &'static str {
+    &LONG_VERSION
+}
+
+fn format_anyhow_error(error: &anyhow::Error) -> String {
+    format!("Error in cleanrun version {}:\n{error:#}", long_version())
 }
 
 #[derive(Parser, Debug)]
@@ -104,9 +113,9 @@ fn match_illumina_run_name(s: &OsStr) -> RegexDateResult {
 }
 
 impl TryFrom<UnvalidatedConfig> for Config {
-    type Error = String;
+    type Error = anyhow::Error;
 
-    fn try_from(raw: UnvalidatedConfig) -> Result<Self, Self::Error> {
+    fn try_from(raw: UnvalidatedConfig) -> Result<Self> {
         // Paths absolute
         for (field, path) in [
             ("target", &raw.target),
@@ -115,16 +124,16 @@ impl TryFrom<UnvalidatedConfig> for Config {
             ("lock_file_path", &raw.lock_file_path),
         ] {
             if !path.is_absolute() {
-                return Err(format!(
+                bail!(
                     "config field '{field}' must be an absolute path, got: {}",
                     path.display()
-                ));
+                );
             }
         }
 
         // Period parseable
         let period = humantime::parse_duration(&raw.period)
-            .map_err(|e| format!("invalid period {:?}: {e}", raw.period))?;
+            .with_context(|| format!("invalid period {:?}", raw.period))?;
 
         // Period cannot be smaller than 24 hours. This is because this program measures the age of
         // a run by the mtime of the top-level directory, however data can be written into subdirectories
@@ -133,20 +142,21 @@ impl TryFrom<UnvalidatedConfig> for Config {
         // that long), and so the time may be at most 24 hours off.
         // Practically, the period is going to be > 14 days, so this is just a safety measure.
         if period < Duration::from_hours(24 * 3) {
-            return Err(format!(
+            bail!(
                 "In config, period must be at least 72 hours, but is set to {}",
                 humantime::format_duration(period)
-            ));
+            );
         }
 
         // Target a canonical directory
-        let target = fs::canonicalize(&raw.target)
-            .map_err(|e| format!("config field 'target' is not an existing directory: {e}"))?;
+        let target = fs::canonicalize(&raw.target).context(
+            "config field 'target' is not an existing directory, or could not be canonicalized",
+        )?;
         if !target.is_dir() {
-            return Err(format!(
+            bail!(
                 "config field 'target' is not a directory: {}",
                 target.display()
-            ));
+            );
         }
 
         // Files must be files if they exist, and their parent must be existing directory
@@ -157,23 +167,23 @@ impl TryFrom<UnvalidatedConfig> for Config {
         ] {
             if path.exists() {
                 if !path.is_file() {
-                    return Err(format!(
+                    bail!(
                         "config field '{field}' exists but is not a file: {}",
                         path.display()
-                    ));
+                    );
                 }
             } else {
                 let parent = path.parent().ok_or_else(|| {
-                    format!(
+                    anyhow!(
                         "config field '{field}' has no parent directory: {}",
                         path.display()
                     )
                 })?;
                 if !parent.is_dir() {
-                    return Err(format!(
+                    bail!(
                         "config field '{field}' parent directory does not exist: {}",
                         parent.display()
-                    ));
+                    );
                 }
             }
         }
@@ -188,12 +198,12 @@ impl TryFrom<UnvalidatedConfig> for Config {
     }
 }
 
-fn load_config(path: &Path) -> Result<Config, String> {
+fn load_config(path: &Path) -> Result<Config> {
     let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        .with_context(|| format!("failed to read config {}", path.display()))?;
     debug!("Config ({}):\n{}", path.display(), text.trim_end());
     let raw: UnvalidatedConfig = serde_yaml::from_str(&text)
-        .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
+        .with_context(|| format!("failed to parse config {}", path.display()))?;
     Config::try_from(raw)
 }
 
@@ -229,7 +239,7 @@ fn main() -> ExitCode {
     let config = match load_config(&args.config_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{}", format_anyhow_error(&e));
             return ExitCode::from(2);
         }
     };
@@ -291,13 +301,13 @@ fn main() -> ExitCode {
     match run(&config.target, config.period, &mut deleted_list) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            warn!("Scan failed: {e}");
+            warn!("{}", format_anyhow_error(&e));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> io::Result<()> {
+fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Result<()> {
     info!(
         "Cleaning {} with period {}",
         target.display(),
@@ -396,17 +406,14 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> io::R
         }
         removed += 1;
 
-        deleted_list.record_deletion(&path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("failed to record deletion of {}: {e}", path.display()),
-            )
-        })?;
+        deleted_list
+            .record_deletion(&path)
+            .with_context(|| format!("failed to record deletion of {}", path.display()))?;
     }
 
     deleted_list
         .flush()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to flush deleted list: {e}")))?;
+        .context("failed to flush deleted list")?;
 
     let (removed_str, skipped_str) = if deleted_list.is_dry_run() {
         ("would be removed", "would be skipped")

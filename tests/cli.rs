@@ -179,6 +179,13 @@ fn invalid_period_exits_nonzero() {
     let out = run_with_config(&s.config_path);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(concat!(
+            "Error in cleanrun version ",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "stderr was: {stderr}"
+    );
     assert!(stderr.contains("invalid period"), "stderr was: {stderr}");
 }
 
@@ -239,6 +246,13 @@ fn missing_config_file_exits_nonzero() {
     let out = run_with_config(&s.config_path);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(concat!(
+            "Error in cleanrun version ",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "stderr was: {stderr}"
+    );
     assert!(
         stderr.contains("failed to read config"),
         "stderr was: {stderr}"
