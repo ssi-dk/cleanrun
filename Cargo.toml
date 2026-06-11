@@ -13,6 +13,7 @@ chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 regex = "1.12.3"
+anyhow = "1.0.102"
 
 [build-dependencies]
 vergen-git2 = { version = "1", features = ["build"] }
