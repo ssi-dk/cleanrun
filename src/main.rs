@@ -63,6 +63,7 @@ struct Args {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UnvalidatedConfig {
     target: PathBuf,
     period: String,
@@ -89,10 +90,11 @@ struct Config {
     lock_file_path: PathBuf,
 }
 
-static ILLUMINA_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    // YYMMDD_[InstrumentSerialNumber]_[Run Number]_A[FlowCellBarcode]
-    Regex::new(r"^([0-9]{2}[0-2][0-9][0-3][0-9])_[A-Za-z0-9]+_[0-9]+_A[A-Za-z0-9]+$").unwrap()
-});
+// YYMMDD_[InstrumentSerialNumber]_[Run Number]_A[FlowCellBarcode]
+const ILLUMINA_REGEX_STR: &str =
+    r"^([0-9]{2}[0-2][0-9][0-3][0-9])_[A-Za-z0-9]+_[0-9]+_A[A-Za-z0-9]+$";
+
+static ILLUMINA_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(ILLUMINA_REGEX_STR).unwrap());
 
 enum RegexDateResult {
     Date(NaiveDate),
@@ -256,7 +258,7 @@ fn main() -> ExitCode {
     let _lock = match acquire_lock(&config.lock_file_path) {
         Ok(Some(f)) => f,
         Ok(None) => {
-            debug!(
+            info!(
                 "Another instance is running (lock held: {}); exiting",
                 config.lock_file_path.display()
             );
@@ -271,6 +273,9 @@ fn main() -> ExitCode {
         }
     };
 
+    // For dry-run, check log files and deleted list is writeable, because
+    // otherwise, if these were not writeable, a dry run could accidentallty
+    // succeed, since these are not actually written to
     if args.dry_run {
         for (name, path) in [
             ("log_file", &config.log_file),
@@ -348,8 +353,18 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Resul
             }
         };
 
+        // Check directory matches Illumina pattern. If it does, set the mtime to the maximum
+        // of the observed mtime and the date in the name, as a safety measure
         let effective_mtime = match match_illumina_run_name(&entry.file_name()) {
-            RegexDateResult::NoRegexMatch => mtime,
+            RegexDateResult::NoRegexMatch => {
+                warn!(
+                    "Skipping {}: Does not match Illumina pattern {}",
+                    entry.file_name().display(),
+                    ILLUMINA_REGEX_STR
+                );
+                skipped += 1;
+                continue;
+            }
             RegexDateResult::Malformed(raw) => {
                 warn!(
                     "Skipping {}: matched Illumina pattern but date is malformed: {raw}",
@@ -360,7 +375,7 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Resul
             }
             RegexDateResult::Date(date) => {
                 let name_time: SystemTime = date.and_hms_opt(0, 0, 0).unwrap().and_utc().into();
-                mtime.min(name_time)
+                mtime.max(name_time)
             }
         };
 
@@ -399,6 +414,7 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Resul
         }
 
         info!("Removing {}", entry.file_name().display());
+        assert!(!deleted_list.is_dry_run());
         if let Err(e) = fs::remove_dir_all(&path) {
             warn!("Failed to remove {}: {e}", path.display());
             skipped += 1;
@@ -409,11 +425,12 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Resul
         deleted_list
             .record_deletion(&path)
             .with_context(|| format!("failed to record deletion of {}", path.display()))?;
-    }
 
-    deleted_list
-        .flush()
-        .context("failed to flush deleted list")?;
+        // Flush after each delete
+        deleted_list
+            .flush()
+            .context("failed to flush deleted list")?;
+    }
 
     let (removed_str, skipped_str) = if deleted_list.is_dry_run() {
         ("would be removed", "would be skipped")
@@ -456,16 +473,15 @@ fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
         debug!("--dry-run set; logging to stderr only")
     }
 
-    let default_level = if log_file.is_none() {
-        LevelFilter::Debug
-    } else {
-        LevelFilter::Warn
-    };
+    let default_level = LevelFilter::Warn;
+
+    // Set level
     let stderr_level = std::env::var("RUST_LOG")
         .ok()
         .and_then(|v| v.parse::<LevelFilter>().ok())
         .unwrap_or(default_level);
 
+    // Format logger messages
     let format =
         |out: fern::FormatCallback, message: &std::fmt::Arguments, record: &log::Record| {
             out.finish(format_args!(
@@ -476,6 +492,7 @@ fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
             ))
         };
 
+    // Split logging to both stderr and the logger
     let stderr_dispatch = fern::Dispatch::new()
         .level(stderr_level)
         .format(format)
@@ -531,8 +548,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let target = tmp.path().join("target");
         fs::create_dir(&target).unwrap();
-        mkdir_aged(&target, "old-a", days(60));
-        mkdir_aged(&target, "old-b", days(60));
+        mkdir_aged(&target, "240101_INST1_1_AFC001", days(60));
+        mkdir_aged(&target, "240102_INST1_2_AFC002", days(60));
 
         let mut deleted_list = DeletedList::Actual(Box::new(FailingWriter));
         let err = run(&target, days(30), &mut deleted_list).unwrap_err();
