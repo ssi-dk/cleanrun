@@ -65,7 +65,7 @@ impl Scratch {
 
     fn write_config(&self, period: &str) {
         let yaml = format!(
-            "target: {}\nperiod: {}\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+            "target: {}\nperiod: {}\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
             self.target.display(),
             period,
             self.log_file.display(),
@@ -196,7 +196,7 @@ fn invalid_period_exits_nonzero() {
 fn unknown_config_field_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\nunexpected: true\n",
+        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\nunexpected: true\n",
         s.target.display(),
         s.log_file.display(),
         s.deleted_list.display(),
@@ -216,7 +216,7 @@ fn missing_target_exits_nonzero() {
     let s = Scratch::new();
     let bogus = s.target.join("does-not-exist");
     let yaml = format!(
-        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
         bogus.display(),
         s.log_file.display(),
         s.deleted_list.display(),
@@ -229,37 +229,43 @@ fn missing_target_exits_nonzero() {
 }
 
 #[test]
-fn example_config_is_parseable() {
-    // Load the example config, redirect its paths at tmp locations, and run
-    // the binary in dry-run mode. Guards against the shipped example drifting
-    // out of sync with the Config schema.
-    let example = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.yaml"))
-        .expect("examples/config.yaml should exist");
-    let mut value: serde_yaml::Value =
-        serde_yaml::from_str(&example).expect("example config must be valid YAML");
+fn shipped_configs_are_parseable() {
+    // Load shipped configs, redirect their paths at tmp locations, and run the
+    // binary in dry-run mode. Guards against configs drifting out of sync with
+    // the Config schema.
+    for config in [
+        "examples/config.yaml",
+        "deploy/nextseq1000_1/config.yaml",
+        "deploy/nextseq1000_2/config.yaml",
+    ] {
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(config);
+        let text = fs::read_to_string(&config_path).expect("shipped config should exist");
+        let mut value: serde_yaml::Value =
+            serde_yaml::from_str(&text).expect("shipped config must be valid YAML");
 
-    let s = Scratch::new();
-    let map = value
-        .as_mapping_mut()
-        .expect("example config must be a mapping");
-    map.insert("target".into(), s.target.display().to_string().into());
-    map.insert("log_file".into(), s.log_file.display().to_string().into());
-    map.insert(
-        "deleted_list".into(),
-        s.deleted_list.display().to_string().into(),
-    );
-    map.insert(
-        "lock_file_path".into(),
-        s.lock_file_path.display().to_string().into(),
-    );
-    fs::write(&s.config_path, serde_yaml::to_string(&value).unwrap()).unwrap();
+        let s = Scratch::new();
+        let map = value
+            .as_mapping_mut()
+            .expect("shipped config must be a mapping");
+        map.insert("target".into(), s.target.display().to_string().into());
+        map.insert("log_file".into(), s.log_file.display().to_string().into());
+        map.insert(
+            "deleted_list".into(),
+            s.deleted_list.display().to_string().into(),
+        );
+        map.insert(
+            "lock_file_path".into(),
+            s.lock_file_path.display().to_string().into(),
+        );
+        fs::write(&s.config_path, serde_yaml::to_string(&value).unwrap()).unwrap();
 
-    let out = run_with_config_and_flags(&s.config_path, &["--dry-run"]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        let out = run_with_config_and_flags(&s.config_path, &["--dry-run"]);
+        assert!(
+            out.status.success(),
+            "{config} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
