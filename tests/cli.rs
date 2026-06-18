@@ -79,9 +79,11 @@ impl Scratch {
 #[test]
 fn deletes_old_keeps_new() {
     let s = Scratch::new();
-    let old = mkdir_aged(&s.target, "old", days(60));
-    let new = mkdir_aged(&s.target, "new", days(1));
-    let expected_old = fs::canonicalize(&s.target).unwrap().join("old");
+    let old_name = "240101_INST1_1_AFC001";
+    let new_name = "240102_INST1_2_AFC002";
+    let old = mkdir_aged(&s.target, old_name, days(60));
+    let new = mkdir_aged(&s.target, new_name, days(1));
+    let expected_old = fs::canonicalize(&s.target).unwrap().join(old_name);
     s.write_config("30d");
 
     let out = run_with_config(&s.config_path);
@@ -101,7 +103,7 @@ fn deletes_old_keeps_new() {
 #[test]
 fn dry_run_deletes_nothing_and_checks_writability() {
     let s = Scratch::new();
-    let old = mkdir_aged(&s.target, "old", days(60));
+    let old = mkdir_aged(&s.target, "240101_INST1_1_AFC001", days(60));
     s.write_config("30d");
 
     let out = run_with_config_and_flags(&s.config_path, &["--dry-run"]);
@@ -121,7 +123,7 @@ fn dry_run_deletes_nothing_and_checks_writability() {
 #[test]
 fn safeguard_skips_ancient_dirs() {
     let s = Scratch::new();
-    let ancient = mkdir_aged(&s.target, "ancient", days(365 * 10));
+    let ancient = mkdir_aged(&s.target, "200101_INST1_1_AFC001", days(365 * 10));
     s.write_config("30d");
 
     let out = run_with_config(&s.config_path);
@@ -156,8 +158,9 @@ fn files_at_top_level_are_ignored() {
 fn appends_to_existing_list() {
     let s = Scratch::new();
     fs::write(&s.deleted_list, "previous-run\n").unwrap();
-    mkdir_aged(&s.target, "old", days(60));
-    let expected_old = fs::canonicalize(&s.target).unwrap().join("old");
+    let old_name = "240101_INST1_1_AFC001";
+    mkdir_aged(&s.target, old_name, days(60));
+    let expected_old = fs::canonicalize(&s.target).unwrap().join(old_name);
     s.write_config("30d");
 
     let out = run_with_config(&s.config_path);
@@ -187,6 +190,25 @@ fn invalid_period_exits_nonzero() {
         "stderr was: {stderr}"
     );
     assert!(stderr.contains("invalid period"), "stderr was: {stderr}");
+}
+
+#[test]
+fn unknown_config_field_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: {}\nperiod: 30d\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\nunexpected: true\n",
+        s.target.display(),
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config(&s.config_path);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown field"), "stderr was: {stderr}");
+    assert!(stderr.contains("unexpected"), "stderr was: {stderr}");
 }
 
 #[test]
