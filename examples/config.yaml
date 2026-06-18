@@ -1,13 +1,18 @@
 # cleanrun example configuration.
 #
 # Scans `target` and deletes its immediate-child directories that are older
-# than `period`. Loose files and directories older than 5 years are ignored.
+# than `period` and newer than `only_delete_after`.
 
 # Directory to scan. Only its immediate children are considered.
 target: /var/lib/sequencer/runs
 
 # Max age of runs to keep, in humantime format (e.g. "30d", "2w", "1h").
+# Must be more than 72 hours
 period: 30d
+
+# Only delete subdirs last modified after this date. This prevents computer clock
+# issues from deleting everything.
+only_delete_after: 2026-06-18
 
 # General program log (warnings, errors, info). Appended.
 log_file: /var/log/cleanrun/cleanrun.log

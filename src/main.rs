@@ -7,16 +7,12 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::NaiveDate;
+use chrono::{FixedOffset, Local, LocalResult, NaiveDate, TimeZone};
 use clap::Parser;
 use fs2::FileExt;
 use log::{LevelFilter, debug, info, warn};
 use regex::Regex;
 use serde::Deserialize;
-
-// Do not delete directories older than five years, to guard against computer
-// clock issues.
-const SAFEGUARD: Duration = Duration::from_secs(5 * 365 * 24 * 60 * 60);
 
 static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
     let mut s = env!("CARGO_PKG_VERSION").to_owned();
@@ -67,9 +63,19 @@ struct Args {
 struct UnvalidatedConfig {
     target: PathBuf,
     period: String,
+    only_delete_after: String,
     log_file: PathBuf,
     deleted_list: PathBuf,
     lock_file_path: PathBuf,
+}
+
+struct OnlyDeleteAfter {
+    // Display name, such as "2026-01-02"
+    string: String,
+    // Corresponding system time on the current system. This is a best-effort guess,
+    // since it depends on time zone. However, it can be at most 24 hours off due to
+    // timezone effects.
+    system_time: SystemTime,
 }
 
 struct Config {
@@ -79,6 +85,9 @@ struct Config {
     /// Age threshold parsed from the `period` humantime string in the config file.
     /// Duration is minimum 3 days
     period: Duration,
+
+    /// Only delete subdirs whose date is after this date, to prevent computer clock issues
+    only_delete_after: OnlyDeleteAfter,
 
     /// Absolute path. Either an existing file, or a path whose parent directory exists.
     log_file: PathBuf,
@@ -150,6 +159,43 @@ impl TryFrom<UnvalidatedConfig> for Config {
             );
         }
 
+        let only_delete_after = match NaiveDate::parse_from_str(&raw.only_delete_after, "%Y-%m-%d")
+        {
+            Ok(date) => {
+                // Since this is only_delete_after, the minimum age must be at midnight next day,
+                // hence the hours, minutes seconds here.
+                let naive_dt = date.and_hms_opt(23, 59, 59).unwrap();
+
+                // Convert to system time using local time zone and datetime info.
+                // If ambiguous or unknown, we fall back to UTC+1 which is Danish winter time.
+                let system_time: SystemTime = match Local.from_local_datetime(&naive_dt) {
+                    LocalResult::Single(dt) => dt.into(),
+                    LocalResult::Ambiguous(earliest, _) => earliest.into(),
+                    LocalResult::None => {
+                        let danish_time_offset = FixedOffset::east_opt(3600).unwrap();
+                        let dt = danish_time_offset
+                            .from_local_datetime(&naive_dt)
+                            .single()
+                            .unwrap();
+                        dt.into()
+                    }
+                };
+                OnlyDeleteAfter {
+                    string: raw.only_delete_after,
+                    system_time,
+                }
+            }
+            Err(e) => {
+                bail!(
+                    "In config, field 'only_delete_after' could not be parsed as a date in format YYYY-MM-DD. \
+                    Got string: {}.\n\
+                    Got error: {}",
+                    raw.only_delete_after,
+                    e
+                );
+            }
+        };
+
         // Target a canonical directory
         let target = fs::canonicalize(&raw.target).context(
             "config field 'target' is not an existing directory, or could not be canonicalized",
@@ -193,6 +239,7 @@ impl TryFrom<UnvalidatedConfig> for Config {
         Ok(Config {
             target,
             period,
+            only_delete_after,
             log_file: raw.log_file,
             deleted_list: raw.deleted_list,
             lock_file_path: raw.lock_file_path,
@@ -303,7 +350,12 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(&config.target, config.period, &mut deleted_list) {
+    match run(
+        &config.target,
+        config.period,
+        config.only_delete_after,
+        &mut deleted_list,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             warn!("{}", format_anyhow_error(&e));
@@ -312,7 +364,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Result<()> {
+fn run(
+    target: &Path,
+    period: Duration,
+    only_delete_after: OnlyDeleteAfter,
+    deleted_list: &mut DeletedList,
+) -> Result<()> {
     info!(
         "Cleaning {} with period {}",
         target.display(),
@@ -396,12 +453,12 @@ fn run(target: &Path, period: Duration, deleted_list: &mut DeletedList) -> Resul
             continue;
         }
 
-        // See comment of SAFEGUARD for why
-        if age > SAFEGUARD {
+        if effective_mtime <= only_delete_after.system_time {
             debug!(
-                "Skipping subdirectory older than 5 years: {} \
+                "Skipping subdirectory {} older than config's only_delete_after {} \
                 - this is a safeguard to prevent clock issues or archives from being deleted",
-                entry.file_name().display()
+                entry.file_name().display(),
+                only_delete_after.string,
             );
             skipped += 1;
             continue;
@@ -552,7 +609,16 @@ mod tests {
         mkdir_aged(&target, "240102_INST1_2_AFC002", days(60));
 
         let mut deleted_list = DeletedList::Actual(Box::new(FailingWriter));
-        let err = run(&target, days(30), &mut deleted_list).unwrap_err();
+        let err = run(
+            &target,
+            days(30),
+            OnlyDeleteAfter {
+                string: "1970-01-01".to_owned(),
+                system_time: SystemTime::UNIX_EPOCH,
+            },
+            &mut deleted_list,
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("failed to record deletion"));
 
