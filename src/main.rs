@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
@@ -123,24 +123,66 @@ fn match_illumina_run_name(s: &OsStr) -> RegexDateResult {
     }
 }
 
+// Config paths can begin with / or ~. If the latter, replace ~ with env var HOME.
+// Reject if not these two.
+fn home_resolve_config_path(
+    path: &Path,
+    label: &str,
+    home: &mut Option<PathBuf>,
+) -> Result<PathBuf> {
+    let mut components = path.components();
+    match components.next() {
+        None => bail!("In config, field {} is an empty string", label),
+        Some(Component::RootDir) => Ok(path.to_path_buf()),
+        Some(Component::Normal(first)) if first == "~" => {
+            let mut expanded = match home {
+                None => {
+                    let buf = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Config field {} begins with ~, but env var HOME not found",
+                            label
+                        )
+                    })?);
+                    if !buf.is_absolute() {
+                        bail!(
+                            "Config field {} begins with ~, but env var HOME is not absolute, found {}",
+                            label,
+                            buf.display()
+                        )
+                    }
+                    home.replace(buf.clone());
+                    buf
+                }
+                Some(h) => h.clone(),
+            };
+            for component in components {
+                expanded.push(component.as_os_str())
+            }
+            Ok(expanded)
+        }
+        Some(_) => bail!("In config, field {} does not begin with / or ~", label),
+    }
+}
+
 impl TryFrom<UnvalidatedConfig> for Config {
     type Error = anyhow::Error;
 
     fn try_from(raw: UnvalidatedConfig) -> Result<Self> {
-        // Paths absolute
-        for (field, path) in [
-            ("target", &raw.target),
-            ("log_file", &raw.log_file),
-            ("deleted_list", &raw.deleted_list),
-            ("lock_file_path", &raw.lock_file_path),
-        ] {
-            if !path.is_absolute() {
-                bail!(
-                    "config field '{field}' must be an absolute path, got: {}",
-                    path.display()
-                );
-            }
-        }
+        let mut home_env_var: Option<PathBuf> = None;
+        let target = home_resolve_config_path(&raw.target, "target", &mut home_env_var)?
+            .canonicalize()
+            .with_context(|| {
+                format!(
+                    "Failed to canonicalize config target path: {}",
+                    raw.target.display()
+                )
+            })?;
+
+        let log_file = home_resolve_config_path(&raw.log_file, "log_file", &mut home_env_var)?;
+        let deleted_list =
+            home_resolve_config_path(&raw.deleted_list, "deleted_list", &mut home_env_var)?;
+        let lock_file_path =
+            home_resolve_config_path(&raw.lock_file_path, "lock_file_path", &mut home_env_var)?;
 
         // Period parseable
         let period = humantime::parse_duration(&raw.period)
@@ -197,9 +239,6 @@ impl TryFrom<UnvalidatedConfig> for Config {
         };
 
         // Target a canonical directory
-        let target = fs::canonicalize(&raw.target).context(
-            "config field 'target' is not an existing directory, or could not be canonicalized",
-        )?;
         if !target.is_dir() {
             bail!(
                 "config field 'target' is not a directory: {}",
@@ -209,9 +248,9 @@ impl TryFrom<UnvalidatedConfig> for Config {
 
         // Files must be files if they exist, and their parent must be existing directory
         for (field, path) in [
-            ("log_file", &raw.log_file),
-            ("deleted_list", &raw.deleted_list),
-            ("lock_file_path", &raw.lock_file_path),
+            ("log_file", &log_file),
+            ("deleted_list", &deleted_list),
+            ("lock_file_path", &lock_file_path),
         ] {
             if path.exists() {
                 if !path.is_file() {
@@ -240,9 +279,9 @@ impl TryFrom<UnvalidatedConfig> for Config {
             target,
             period,
             only_delete_after,
-            log_file: raw.log_file,
-            deleted_list: raw.deleted_list,
-            lock_file_path: raw.lock_file_path,
+            log_file,
+            deleted_list,
+            lock_file_path,
         })
     }
 }
