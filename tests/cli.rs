@@ -23,6 +23,20 @@ fn run_with_config_and_flags(config_path: &Path, extra: &[&str]) -> Output {
         .expect("failed to execute cleanrun")
 }
 
+fn run_with_config_and_home(config_path: &Path, home: Option<&str>) -> Output {
+    let mut command = Command::new(bin());
+    command.arg("--config-path").arg(config_path);
+    match home {
+        Some(home) => {
+            command.env("HOME", home);
+        }
+        None => {
+            command.env_remove("HOME");
+        }
+    }
+    command.output().expect("failed to execute cleanrun")
+}
+
 fn mkdir_aged(parent: &Path, name: &str, age: Duration) -> PathBuf {
     let p = parent.join(name);
     fs::create_dir(&p).unwrap();
@@ -226,6 +240,116 @@ fn missing_target_exits_nonzero() {
 
     let out = run_with_config(&s.config_path);
     assert!(!out.status.success());
+}
+
+#[test]
+fn tilde_config_paths_expand_from_home() {
+    let s = Scratch::new();
+    let home = s._tmp.path().join("home");
+    let target = home.join("target");
+    fs::create_dir_all(&target).unwrap();
+
+    let old_name = "240101_INST1_1_AFC001";
+    mkdir_aged(&target, old_name, days(60));
+    let expected_old = fs::canonicalize(&target).unwrap().join(old_name);
+
+    let yaml = "\
+target: ~/target
+period: 30d
+only_delete_after: 2020-01-01
+log_file: ~/cleanrun.log
+deleted_list: ~/deleted.list
+lock_file_path: ~/cleanrun.lock
+";
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config_and_home(&s.config_path, Some(home.to_str().unwrap()));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(!target.join(old_name).exists(), "old dir should be deleted");
+    let listed = fs::read_to_string(home.join("deleted.list")).unwrap();
+    assert_eq!(listed.trim(), expected_old.display().to_string());
+}
+
+#[test]
+fn relative_config_path_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config(&s.config_path);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not begin with / or ~"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn tilde_user_config_path_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: ~someone/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config(&s.config_path);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not begin with / or ~"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn tilde_config_path_without_home_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config_and_home(&s.config_path, None);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("HOME not found"), "stderr was: {stderr}");
+}
+
+#[test]
+fn tilde_config_path_with_relative_home_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config_and_home(&s.config_path, Some("relative-home"));
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("HOME is not absolute"),
+        "stderr was: {stderr}"
+    );
 }
 
 #[test]
