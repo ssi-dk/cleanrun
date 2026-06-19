@@ -23,7 +23,7 @@ static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
         (Some(sha), Some(date)) => {
             s.push_str(" commit ");
             s.push_str(sha);
-            s.push_str(" at ");
+            s.push_str(" from ");
             s.push_str(date);
             if option_env!("VERGEN_GIT_DIRTY").is_some_and(|s| s == "true") {
                 s.push_str(" (dirty git repository)");
@@ -340,6 +340,7 @@ fn main() -> ExitCode {
         eprintln!("failed to initialise logging: {e}");
         return ExitCode::from(2);
     }
+    info!("Starting cleanrun version {}", *LONG_VERSION);
 
     let _lock = match acquire_lock(&config.lock_file_path) {
         Ok(Some(f)) => f,
@@ -410,9 +411,10 @@ fn run(
     deleted_list: &mut DeletedList,
 ) -> Result<()> {
     info!(
-        "Cleaning {} with period {}",
+        "Cleaning {} with min age {}, min mtime {}",
         target.display(),
-        humantime::format_duration(period)
+        humantime::format_duration(period),
+        only_delete_after.string,
     );
     let now = SystemTime::now();
     let entries = fs::read_dir(target)?;
@@ -509,7 +511,11 @@ fn run(
             continue;
         }
 
-        info!("Removing {}", entry.file_name().display());
+        info!(
+            "Removing {} with age {}",
+            entry.file_name().display(),
+            humantime::Duration::from(age)
+        );
         assert!(!deleted_list.is_dry_run());
         if let Err(e) = fs::remove_dir_all(&path) {
             warn!("Failed to remove {}: {e}", path.display());
