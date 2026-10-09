@@ -6,6 +6,9 @@ use std::time::{Duration, SystemTime};
 use filetime::FileTime;
 use tempfile::TempDir;
 
+// YYMMDD_[InstrumentSerialNumber]_[Run Number]_A[FlowCellBarcode]
+const ILLUMINA_REGEX: &str = r"^([0-9]{2}[0-2][0-9][0-3][0-9])_[A-Za-z0-9]+_[0-9]+_A[A-Za-z0-9]+$";
+
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cleanrun"))
 }
@@ -79,7 +82,7 @@ impl Scratch {
 
     fn write_config(&self, period: &str) {
         let yaml = format!(
-            "target: {}\nperiod: {}\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+            "target: {}\nperiod: {}\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
             self.target.display(),
             period,
             self.log_file.display(),
@@ -210,7 +213,7 @@ fn invalid_period_exits_nonzero() {
 fn unknown_config_field_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\nunexpected: true\n",
+        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\nunexpected: true\n",
         s.target.display(),
         s.log_file.display(),
         s.deleted_list.display(),
@@ -230,7 +233,7 @@ fn missing_target_exits_nonzero() {
     let s = Scratch::new();
     let bogus = s.target.join("does-not-exist");
     let yaml = format!(
-        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
         bogus.display(),
         s.log_file.display(),
         s.deleted_list.display(),
@@ -253,14 +256,17 @@ fn tilde_config_paths_expand_from_home() {
     mkdir_aged(&target, old_name, days(60));
     let expected_old = fs::canonicalize(&target).unwrap().join(old_name);
 
-    let yaml = "\
+    let yaml = format!(
+        "\
 target: ~/target
+delete_regex: '{ILLUMINA_REGEX}'
 period: 30d
 only_delete_after: 2020-01-01
 log_file: ~/cleanrun.log
 deleted_list: ~/deleted.list
 lock_file_path: ~/cleanrun.lock
-";
+"
+    );
     fs::write(&s.config_path, yaml).unwrap();
 
     let out = run_with_config_and_home(&s.config_path, Some(home.to_str().unwrap()));
@@ -279,7 +285,7 @@ lock_file_path: ~/cleanrun.lock
 fn relative_config_path_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
         s.log_file.display(),
         s.deleted_list.display(),
         s.lock_file_path.display(),
@@ -299,7 +305,7 @@ fn relative_config_path_exits_nonzero() {
 fn tilde_user_config_path_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: ~someone/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: ~someone/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
         s.log_file.display(),
         s.deleted_list.display(),
         s.lock_file_path.display(),
@@ -319,7 +325,7 @@ fn tilde_user_config_path_exits_nonzero() {
 fn tilde_config_path_without_home_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
         s.log_file.display(),
         s.deleted_list.display(),
         s.lock_file_path.display(),
@@ -336,7 +342,7 @@ fn tilde_config_path_without_home_exits_nonzero() {
 fn tilde_config_path_with_relative_home_exits_nonzero() {
     let s = Scratch::new();
     let yaml = format!(
-        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\n",
+        "target: ~/target\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '{ILLUMINA_REGEX}'\n",
         s.log_file.display(),
         s.deleted_list.display(),
         s.lock_file_path.display(),
@@ -408,5 +414,126 @@ fn missing_config_file_exits_nonzero() {
     assert!(
         stderr.contains("failed to read config"),
         "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn dirs_not_matching_delete_regex_are_kept() {
+    let s = Scratch::new();
+    let matching = mkdir_aged(&s.target, "240101_INST1_1_AFC001", days(60));
+    let non_matching = mkdir_aged(&s.target, "not_a_run", days(60));
+    s.write_config("30d");
+
+    let out = run_with_config(&s.config_path);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(!matching.exists(), "matching old dir should be deleted");
+    assert!(
+        non_matching.exists(),
+        "non-matching dir must not be deleted"
+    );
+}
+
+#[test]
+fn invalid_delete_regex_exits_nonzero() {
+    let s = Scratch::new();
+    let yaml = format!(
+        "target: {}\nperiod: 30d\nonly_delete_after: 2020-01-01\nlog_file: {}\ndeleted_list: {}\nlock_file_path: {}\ndelete_regex: '('\n",
+        s.target.display(),
+        s.log_file.display(),
+        s.deleted_list.display(),
+        s.lock_file_path.display(),
+    );
+    fs::write(&s.config_path, yaml).unwrap();
+
+    let out = run_with_config(&s.config_path);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("delete_regex"), "stderr was: {stderr}");
+}
+
+#[test]
+fn removal_failure_continues_and_exits_nonzero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Scratch::new();
+    let stuck = mkdir_aged(&s.target, "240101_INST1_1_AFC001", days(60));
+    let removable = mkdir_aged(&s.target, "240102_INST1_2_AFC002", days(60));
+
+    // A file inside a read-only subdirectory cannot be unlinked, so removal of
+    // `stuck` fails partway.
+    let locked = stuck.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("file"), b"data").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // Creating `locked` bumped the run dir's mtime, so age it again
+    let mtime = SystemTime::now() - days(60);
+    filetime::set_file_mtime(&stuck, FileTime::from_system_time(mtime)).unwrap();
+    s.write_config("30d");
+
+    let out = run_with_config(&s.config_path);
+
+    // Restore permissions so TempDir can clean up
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("Failed to remove"), "stderr: {stderr}");
+    assert!(!removable.exists(), "other dirs should still be processed");
+
+    let listed = fs::read_to_string(&s.deleted_list).unwrap();
+    let expected = fs::canonicalize(&s.target)
+        .unwrap()
+        .join("240102_INST1_2_AFC002");
+    assert_eq!(listed.trim(), expected.display().to_string());
+}
+
+#[test]
+fn logs_before_config_parsed_go_to_stderr_and_later_logs_to_file() {
+    let s = Scratch::new();
+    s.write_config("30d");
+
+    let out = Command::new(bin())
+        .arg("--config-path")
+        .arg(&s.config_path)
+        .env("RUST_LOG", "debug")
+        .output()
+        .expect("failed to execute cleanrun");
+    assert!(out.status.success());
+
+    // The config is logged at debug level while it is being loaded, before the
+    // log file is known
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Config ("), "stderr was: {stderr}");
+
+    let logged = fs::read_to_string(&s.log_file).unwrap();
+    assert!(
+        logged.contains("Starting cleanrun version"),
+        "log file was: {logged}"
+    );
+}
+
+#[test]
+fn held_lock_exits_successfully_without_deleting() {
+    let s = Scratch::new();
+    let old = mkdir_aged(&s.target, "240101_INST1_1_AFC001", days(60));
+    s.write_config("30d");
+
+    let lock = fs::File::create(&s.lock_file_path).unwrap();
+    lock.try_lock().unwrap();
+
+    let out = run_with_config(&s.config_path);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        old.exists(),
+        "nothing may be deleted while the lock is held"
     );
 }
