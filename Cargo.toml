@@ -3,11 +3,11 @@ name = "cleanrun"
 version = "0.1.0"
 edition = "2024"
 authors = ["Jakob Nybo Andersen", "Statens Serum Institut"]
+rust-version = "1.91"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 humantime = "2"
-fs2 = "0.4"
 log = "0.4"
 fern = "0.6"
 chrono = "0.4"

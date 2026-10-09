@@ -1,15 +1,13 @@
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{FixedOffset, Local, LocalResult, NaiveDate, TimeZone};
 use clap::Parser;
-use fs2::FileExt;
 use log::{LevelFilter, debug, info, warn};
 use regex::Regex;
 use serde::Deserialize;
@@ -62,6 +60,7 @@ struct Args {
 #[serde(deny_unknown_fields)]
 struct UnvalidatedConfig {
     target: PathBuf,
+    delete_regex: String,
     period: String,
     only_delete_after: String,
     log_file: PathBuf,
@@ -82,6 +81,8 @@ struct Config {
     /// Absolute, canonicalized path to an existing directory. Symlinks are resolved.
     target: PathBuf,
 
+    delete_regex: Regex,
+
     /// Age threshold parsed from the `period` humantime string in the config file.
     /// Duration is minimum 3 days
     period: Duration,
@@ -97,30 +98,6 @@ struct Config {
 
     /// Absolute path. Either an existing file, or a path whose parent directory exists.
     lock_file_path: PathBuf,
-}
-
-// YYMMDD_[InstrumentSerialNumber]_[Run Number]_A[FlowCellBarcode]
-const ILLUMINA_REGEX_STR: &str =
-    r"^([0-9]{2}[0-2][0-9][0-3][0-9])_[A-Za-z0-9]+_[0-9]+_A[A-Za-z0-9]+$";
-
-static ILLUMINA_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(ILLUMINA_REGEX_STR).unwrap());
-
-enum RegexDateResult {
-    Date(NaiveDate),
-    Malformed(String),
-    NoRegexMatch,
-}
-
-fn match_illumina_run_name(s: &OsStr) -> RegexDateResult {
-    let caps = match s.to_str().and_then(|s| ILLUMINA_REGEX.captures(s)) {
-        Some(s) => s,
-        None => return RegexDateResult::NoRegexMatch,
-    };
-    let yymmdd = caps.get(1).unwrap().as_str();
-    match NaiveDate::parse_from_str(yymmdd, "%y%m%d") {
-        Err(_) => RegexDateResult::Malformed(yymmdd.to_owned()),
-        Ok(d) => RegexDateResult::Date(d),
-    }
 }
 
 // Config paths can begin with / or ~. If the latter, replace ~ with env var HOME.
@@ -168,6 +145,9 @@ impl TryFrom<UnvalidatedConfig> for Config {
     type Error = anyhow::Error;
 
     fn try_from(raw: UnvalidatedConfig) -> Result<Self> {
+        let delete_regex = regex::Regex::new(&raw.delete_regex)
+            .context("Could not compile config's `delete_regex` to Regex.")?;
+
         let mut home_env_var: Option<PathBuf> = None;
         let target = home_resolve_config_path(&raw.target, "target", &mut home_env_var)?
             .canonicalize()
@@ -188,7 +168,7 @@ impl TryFrom<UnvalidatedConfig> for Config {
         let period = humantime::parse_duration(&raw.period)
             .with_context(|| format!("invalid period {:?}", raw.period))?;
 
-        // Period cannot be smaller than 24 hours. This is because this program measures the age of
+        // Period cannot be smaller than 72 hours. This is because this program measures the age of
         // a run by the mtime of the top-level directory, however data can be written into subdirectories
         // without modifying mtime.
         // We assume the files are written over a period of < 24 hours (since sequencing takes at most
@@ -277,6 +257,7 @@ impl TryFrom<UnvalidatedConfig> for Config {
 
         Ok(Config {
             target,
+            delete_regex,
             period,
             only_delete_after,
             log_file,
@@ -324,6 +305,16 @@ impl DeletedList {
 fn main() -> ExitCode {
     let args = Args::parse();
 
+    // Until the config has been parsed, we don't know where the log file is,
+    // so log only to stderr until the log file is attached below.
+    let log_file = match setup_logging() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("failed to initialise logging: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
     let config = match load_config(&args.config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -332,12 +323,10 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = setup_logging(if args.dry_run {
-        None
-    } else {
-        Some(&config.log_file)
-    }) {
-        eprintln!("failed to initialise logging: {e}");
+    if args.dry_run {
+        debug!("--dry-run set; logging to stderr only");
+    } else if let Err(e) = log_file.attach(&config.log_file) {
+        eprintln!("failed to open log file {}: {e}", config.log_file.display());
         return ExitCode::from(2);
     }
     info!("Starting cleanrun version {}", *LONG_VERSION);
@@ -392,11 +381,13 @@ fn main() -> ExitCode {
 
     match run(
         &config.target,
+        &config.delete_regex,
         config.period,
         config.only_delete_after,
         &mut deleted_list,
     ) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
         Err(e) => {
             warn!("{}", format_anyhow_error(&e));
             ExitCode::FAILURE
@@ -404,12 +395,36 @@ fn main() -> ExitCode {
     }
 }
 
+/// Counts failures to read directory entries. Only the first failure is logged as a
+/// warning, since one unreadable entry usually means many are, and the rest are
+/// logged at debug level.
+#[derive(Default)]
+struct ReadFailures {
+    count: u32,
+}
+
+impl ReadFailures {
+    fn report(&mut self, message: std::fmt::Arguments) {
+        if self.count == 0 {
+            warn!("{message} (further read failures are logged at debug level)");
+        } else {
+            debug!("{message}");
+        }
+        self.count += 1;
+    }
+}
+
+/// Deletes old matching subdirectories of `target`. Failures on individual entries
+/// do not stop the run; instead, the number of such failures is returned, and the
+/// caller should treat a nonzero count as an error.
+/// Returns `Err` for failures that abort the run early.
 fn run(
     target: &Path,
+    delete_regex: &Regex,
     period: Duration,
     only_delete_after: OnlyDeleteAfter,
     deleted_list: &mut DeletedList,
-) -> Result<()> {
+) -> Result<u32> {
     info!(
         "Cleaning {} with min age {}, min mtime {}",
         target.display(),
@@ -418,13 +433,17 @@ fn run(
     );
     let now = SystemTime::now();
     let entries = fs::read_dir(target)?;
-    let (mut removed, mut skipped) = (0u32, 0u32);
+    let (mut removed, mut skipped, mut removal_failures) = (0u32, 0u32, 0u32);
+    let mut read_failures = ReadFailures::default();
 
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                warn!("Failed to read entry in {}: {e}", target.display());
+                read_failures.report(format_args!(
+                    "Failed to read entry in {}: {e}",
+                    target.display()
+                ));
                 continue;
             }
         };
@@ -433,51 +452,42 @@ fn run(
         let metadata = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
-                warn!("Stat failed for {}: {e}", path.display());
+                read_failures.report(format_args!("Stat failed for {}: {e}", path.display()));
                 continue;
             }
         };
 
-        // We only copy directories because sequencing runs are directories - files
+        // We only copy directories because sequencing runs are directories
         if !metadata.is_dir() {
+            continue;
+        }
+
+        // Skip all entries whose file name does not match the regex in the config
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| delete_regex.is_match(s))
+        {
+            debug!(
+                "Skipping directory not matching regex: {}",
+                entry.file_name().display()
+            );
+            skipped += 1;
             continue;
         }
 
         let mtime = match metadata.modified() {
             Ok(t) => t,
             Err(e) => {
-                warn!("mtime unavailable for {}: {e}", path.display());
+                read_failures.report(format_args!(
+                    "mtime unavailable for {}: {e}",
+                    path.display()
+                ));
                 continue;
             }
         };
 
-        // Check directory matches Illumina pattern. If it does, set the mtime to the maximum
-        // of the observed mtime and the date in the name, as a safety measure
-        let effective_mtime = match match_illumina_run_name(&entry.file_name()) {
-            RegexDateResult::NoRegexMatch => {
-                warn!(
-                    "Skipping {}: Does not match Illumina pattern {}",
-                    entry.file_name().display(),
-                    ILLUMINA_REGEX_STR
-                );
-                skipped += 1;
-                continue;
-            }
-            RegexDateResult::Malformed(raw) => {
-                warn!(
-                    "Skipping {}: matched Illumina pattern but date is malformed: {raw}",
-                    entry.file_name().display()
-                );
-                skipped += 1;
-                continue;
-            }
-            RegexDateResult::Date(date) => {
-                let name_time: SystemTime = date.and_hms_opt(0, 0, 0).unwrap().and_utc().into();
-                mtime.max(name_time)
-            }
-        };
-
-        let age = match now.duration_since(effective_mtime) {
+        let age = match now.duration_since(mtime) {
             Ok(a) => a,
             Err(_) => {
                 warn!("Skipping {}: mtime in the future", path.display());
@@ -494,7 +504,7 @@ fn run(
             continue;
         }
 
-        if effective_mtime <= only_delete_after.system_time {
+        if mtime <= only_delete_after.system_time {
             debug!(
                 "Skipping subdirectory {} older than config's only_delete_after {} \
                 - this is a safeguard to prevent clock issues or archives from being deleted",
@@ -516,10 +526,10 @@ fn run(
             entry.file_name().display(),
             humantime::Duration::from(age)
         );
-        assert!(!deleted_list.is_dry_run());
+
         if let Err(e) = fs::remove_dir_all(&path) {
             warn!("Failed to remove {}: {e}", path.display());
-            skipped += 1;
+            removal_failures += 1;
             continue;
         }
         removed += 1;
@@ -543,7 +553,16 @@ fn run(
         "Completed cleanrun: {} directories {}, {} directories {}",
         removed, removed_str, skipped, skipped_str
     );
-    Ok(())
+
+    let failures = read_failures.count + removal_failures;
+    if failures > 0 {
+        warn!(
+            "Completed cleanrun with failures: {} entries could not be read, \
+            {} directories could not be removed",
+            read_failures.count, removal_failures
+        );
+    }
+    Ok(failures)
 }
 
 fn acquire_lock(path: &Path) -> std::io::Result<Option<File>> {
@@ -552,10 +571,10 @@ fn acquire_lock(path: &Path) -> std::io::Result<Option<File>> {
         .write(true)
         .truncate(false)
         .open(path)?;
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(e) => Err(e),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -570,11 +589,50 @@ fn open_deleted_list(path: &Path) -> io::Result<DeletedList> {
     Ok(DeletedList::Actual(Box::new(BufWriter::new(file))))
 }
 
-fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
-    if log_file.is_none() {
-        debug!("--dry-run set; logging to stderr only")
+/// Log file output that discards messages until a file is attached.
+/// The global logger can only be installed once, but the log file path is only known
+/// after the config has been parsed. So we install the logger at startup with this
+/// as its file output, and attach the file later.
+#[derive(Clone, Default)]
+struct LateLogFile(Arc<Mutex<Option<File>>>);
+
+impl LateLogFile {
+    fn attach(&self, path: &Path) -> io::Result<()> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+        Ok(())
+    }
+}
+
+impl Write for LateLogFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            Some(file) => file.write(buf),
+            None => Ok(buf.len()),
+        }
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        match self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Installs the global logger, logging to stderr and to the returned log file
+/// output, which discards messages until a file is attached to it.
+fn setup_logging() -> Result<LateLogFile, log::SetLoggerError> {
     let default_level = LevelFilter::Warn;
 
     // Set level
@@ -600,19 +658,18 @@ fn setup_logging(log_file: Option<&Path>) -> Result<(), fern::InitError> {
         .format(format)
         .chain(std::io::stderr());
 
-    let mut root = fern::Dispatch::new().chain(stderr_dispatch);
+    let log_file = LateLogFile::default();
+    let file_dispatch = fern::Dispatch::new()
+        .level(LevelFilter::Info)
+        .format(format)
+        .chain(Box::new(log_file.clone()) as Box<dyn Write + Send>);
 
-    if let Some(path) = log_file {
-        let file_dispatch = fern::Dispatch::new()
-            .level(LevelFilter::Info)
-            .format(format)
-            .chain(fern::log_file(path)?);
-        root = root.chain(file_dispatch);
-    }
+    fern::Dispatch::new()
+        .chain(stderr_dispatch)
+        .chain(file_dispatch)
+        .apply()?;
 
-    root.apply()?;
-
-    Ok(())
+    Ok(log_file)
 }
 
 #[cfg(test)]
@@ -649,6 +706,7 @@ mod tests {
     fn run_stops_after_deleted_list_write_failure() {
         let tmp = TempDir::new().unwrap();
         let target = tmp.path().join("target");
+        let regex = Regex::new("^24").unwrap();
         fs::create_dir(&target).unwrap();
         mkdir_aged(&target, "240101_INST1_1_AFC001", days(60));
         mkdir_aged(&target, "240102_INST1_2_AFC002", days(60));
@@ -656,6 +714,7 @@ mod tests {
         let mut deleted_list = DeletedList::Actual(Box::new(FailingWriter));
         let err = run(
             &target,
+            &regex,
             days(30),
             OnlyDeleteAfter {
                 string: "1970-01-01".to_owned(),
