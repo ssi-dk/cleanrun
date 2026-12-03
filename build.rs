@@ -1,6 +1,7 @@
 fn main() {
     let git2 = vergen_git2::Git2Builder::default()
-        .sha(true)
+        // Full commit SHA in --version, so deployments can verify the exact source.
+        .sha(false)
         .dirty(true)
         .commit_date(true)
         .build()
